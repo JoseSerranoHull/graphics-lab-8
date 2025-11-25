@@ -184,6 +184,8 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />
+    <None Include="SHADERS\blur.frag" />
+    <None Include="SHADERS\fullscreen.vert" />
     <None Include="SHADERS\particle.frag" />
     <None Include="SHADERS\particle.vert" />
     <None Include="SHADERS\skybox.frag" />

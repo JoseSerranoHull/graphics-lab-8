@@ -286,6 +286,18 @@ private:
     VkPipeline texturedCubePipeline;
     std::vector<VkDescriptorSet> texturedCubeDescriptorSets;
 
+    // --- Intermediate Scene Resources (Pass 2 Output) ---
+    VkImage sceneImage;
+    VkDeviceMemory sceneImageMemory;
+    VkImageView sceneImageView;
+    VkSampler sceneSampler; // We can reuse offscreenSampler, but safer to have its own
+
+    // --- Post-Process Resources (Pass 3 Pipeline) ---
+    VkDescriptorSetLayout postDescriptorSetLayout;
+    VkPipelineLayout postPipelineLayout;
+    VkPipeline postPipeline;
+    std::vector<VkDescriptorSet> postDescriptorSets;
+
     // --- Main Flow ---
     void initWindow();
     void initVulkan();
@@ -385,6 +397,10 @@ private:
     void createTexturedCubePipeline();
     void createTexturedCubeDescriptorSets();
 
+    /* Post-Proces */
+    void createPostPipeline();
+    void createPostDescriptorSets();
+
     /* Helper functions */
     VkFormat findSupportedFormat(const std::vector<VkFormat>& candidates, VkImageTiling tiling, VkFormatFeatureFlags features);
     VkFormat findDepthFormat();
@@ -428,13 +444,12 @@ void HelloTriangleApplication::initVulkan() {
     createParticleResources();
     createParticlePipeline();
 
-    // Move Textured Cube Pipeline here (it's safe to create the pipeline/layout early)
+    // Move Textured Cube Pipeline here
     createTexturedCubePipeline();
 
-    // --- Buffers & Pools ---
-    // loadModel(); // (Commented out in your code)
+    createPostPipeline(); // <--- Needed to create the layout!
 
-    // Texture/Normal/Height map setup
+    // --- Buffers & Pools ---
     createTextureImage();
     createTextureImageView();
     createTextureSampler();
@@ -501,18 +516,16 @@ void HelloTriangleApplication::initVulkan() {
     // createVertexBuffer();
     // createIndexBuffer();
     createUniformBuffers();
-    
-    // --- CRITICAL: Pool must be created BEFORE allocating sets ---
-    createDescriptorPool(); 
 
-    // --- Allocations ---
+    // Pool is created HERE
+    createDescriptorPool();
+
+    // --- Allocations (Now safe to allocate) ---
     createDescriptorSets();
     createSkyboxDescriptorSets();
+    createTexturedCubeDescriptorSets();
 
-    // --- MOVE THIS HERE ---
-    // Now the pool exists, so we can allocate the sets!
-    createTexturedCubeDescriptorSets(); 
-    // ----------------------
+    createPostDescriptorSets(); // <--- Safe now!
 
     createCommandBuffers();
     createSyncObjects();
@@ -532,31 +545,41 @@ void HelloTriangleApplication::mainLoop() {
 
 void HelloTriangleApplication::cleanup() {
     // 1. Clean up swapchain-dependent resources 
-    // (This now includes the Offscreen Image/View/Sampler from Lab 8)
+    // (Includes offscreen/scene images because they resize with window)
     cleanupSwapChain();
 
-    // --- LAB 8: TEXTURED CUBE PIPELINE CLEANUP ---
+    // --- PIPELINES & LAYOUTS ---
+
+    // Pass 3: Post Process
+    vkDestroyPipeline(device, postPipeline, nullptr);
+    vkDestroyPipelineLayout(device, postPipelineLayout, nullptr);
+    vkDestroyDescriptorSetLayout(device, postDescriptorSetLayout, nullptr);
+
+    // Pass 2: Textured Cube
     vkDestroyPipeline(device, texturedCubePipeline, nullptr);
     vkDestroyPipelineLayout(device, texturedCubePipelineLayout, nullptr);
     vkDestroyDescriptorSetLayout(device, texturedCubeDescriptorSetLayout, nullptr);
-    // ---------------------------------------------
 
-    // Lab 7: Clean up Skybox Pipeline
+    // Pass 1: Skybox
     vkDestroyPipeline(device, skyboxPipeline, nullptr);
     vkDestroyPipelineLayout(device, skyboxPipelineLayout, nullptr);
     vkDestroyDescriptorSetLayout(device, skyboxDescriptorSetLayout, nullptr);
 
-    // Lab 7: Clean up Particle Pipeline
+    // Particles
     vkDestroyPipeline(device, particlePipeline, nullptr);
     vkDestroyPipelineLayout(device, particlePipelineLayout, nullptr);
 
-    // Lab 7: Clean up Particle Buffers
+    // Main Graphics (Pass 1 Solids)
+    vkDestroyPipeline(device, graphicsPipeline, nullptr);
+    vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+    vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
+
+    // --- BUFFERS ---
     vkDestroyBuffer(device, particleVertexBuffer, nullptr);
     vkFreeMemory(device, particleVertexBufferMemory, nullptr);
     vkDestroyBuffer(device, particleIndexBuffer, nullptr);
     vkFreeMemory(device, particleIndexBufferMemory, nullptr);
 
-    // Clean up Meshes
     for (const auto& mesh : meshBuffers) {
         vkDestroyBuffer(device, mesh.vertexBuffer, nullptr);
         vkFreeMemory(device, mesh.vertexBufferMemory, nullptr);
@@ -565,12 +588,6 @@ void HelloTriangleApplication::cleanup() {
     }
     meshBuffers.clear();
 
-    // Clean up Main Graphics Pipeline
-    vkDestroyPipeline(device, graphicsPipeline, nullptr);
-    vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
-    vkDestroyDescriptorSetLayout(device, descriptorSetLayout, nullptr);
-
-    // Clean up Buffers
     vkDestroyBuffer(device, indexBuffer, nullptr);
     vkFreeMemory(device, indexBufferMemory, nullptr);
     vkDestroyBuffer(device, vertexBuffer, nullptr);
@@ -580,9 +597,10 @@ void HelloTriangleApplication::cleanup() {
         vkDestroyBuffer(device, uniformBuffers[i], nullptr);
         vkFreeMemory(device, uniformBuffersMemory[i], nullptr);
     }
+
+    // --- POOLS & SYNC ---
     vkDestroyDescriptorPool(device, descriptorPool, nullptr);
 
-    // Clean up Sync Objects
     for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
         vkDestroySemaphore(device, renderFinishedSemaphores[i], nullptr);
         vkDestroySemaphore(device, imageAvailableSemaphores[i], nullptr);
@@ -1043,21 +1061,23 @@ void HelloTriangleApplication::createUniformBuffers() {
 void HelloTriangleApplication::createDescriptorPool() {
     std::array<VkDescriptorPoolSize, 2> poolSizes{};
 
-    // 1. Uniform Buffers: Main(2) + Skybox(2) + TexturedCube(2)
+    // 1. Uniform Buffers
+    // Main Scene + Skybox + Textured Cube = 3 UBOs per frame
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    poolSizes[0].descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT) * 3; // Increased
+    poolSizes[0].descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT) * 3;
 
-    // 2. Image Samplers: Main(5) + Skybox(1) + TexturedCube(1)
+    // 2. Image Samplers
+    // Main(4) + Skybox(1) + Textured Cube(1) + Post Process(1) = 7 Samplers per frame
     poolSizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSizes[1].descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT) * 7; // Increased
+    poolSizes[1].descriptorCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT) * 7;
 
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
     poolInfo.pPoolSizes = poolSizes.data();
 
-    // Max sets = Main + Skybox + TexturedCube
-    poolInfo.maxSets = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT) * 3; // Increased
+    // Total Sets: Main + Skybox + Textured Cube + Post Process = 4 sets per frame
+    poolInfo.maxSets = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT) * 4;
 
     if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool) != VK_SUCCESS) {
         throw std::runtime_error("Failed to create descriptor pool!");
@@ -1289,15 +1309,19 @@ void HelloTriangleApplication::cleanupSwapChain() {
     vkDestroyImage(device, depthImage, nullptr);
     vkFreeMemory(device, depthImageMemory, nullptr);
 
-    // --- LAB 8: DESTROY OFFSCREEN RESOURCES ---
-    // These depend on screen size, so they must go here
+    // 3. Destroy Offscreen Resources (Pass 1 Target)
     vkDestroySampler(device, offscreenSampler, nullptr);
     vkDestroyImageView(device, offscreenImageView, nullptr);
     vkDestroyImage(device, offscreenImage, nullptr);
     vkFreeMemory(device, offscreenImageMemory, nullptr);
-    // ------------------------------------------
 
-    // 3. Destroy Swapchain
+    // 4. Destroy Scene Resources (Pass 2 Target)
+    vkDestroySampler(device, sceneSampler, nullptr);
+    vkDestroyImageView(device, sceneImageView, nullptr);
+    vkDestroyImage(device, sceneImage, nullptr);
+    vkFreeMemory(device, sceneImageMemory, nullptr);
+
+    // 5. Destroy Swapchain
     vkDestroySwapchainKHR(device, swapChain, nullptr);
 }
 
@@ -1309,57 +1333,51 @@ void HelloTriangleApplication::recordCommandBuffer(VkCommandBuffer commandBuffer
     }
 
     // ========================================================================
-    // PASS 1: Render Scene to Off-screen Texture
+    // PASS 1: Render Skybox & Fire -> 'offscreenImage'
     // ========================================================================
 
-    // 1. Transition Offscreen Image to COLOR_ATTACHMENT_OPTIMAL
+    // 1. Transition offscreenImage to COLOR_ATTACHMENT
     VkImageMemoryBarrier2 barrierToOffscreen{};
     barrierToOffscreen.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    barrierToOffscreen.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT; // Was read in prev frame
+    barrierToOffscreen.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
     barrierToOffscreen.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
     barrierToOffscreen.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     barrierToOffscreen.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    barrierToOffscreen.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; // We don't care about previous content
+    barrierToOffscreen.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barrierToOffscreen.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     barrierToOffscreen.image = offscreenImage;
     barrierToOffscreen.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 
-    VkDependencyInfo dependencyToOffscreen{};
-    dependencyToOffscreen.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dependencyToOffscreen.imageMemoryBarrierCount = 1;
-    dependencyToOffscreen.pImageMemoryBarriers = &barrierToOffscreen;
-    vkCmdPipelineBarrier2(commandBuffer, &dependencyToOffscreen);
+    VkDependencyInfo depToOffscreen{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    depToOffscreen.imageMemoryBarrierCount = 1;
+    depToOffscreen.pImageMemoryBarriers = &barrierToOffscreen;
+    vkCmdPipelineBarrier2(commandBuffer, &depToOffscreen);
 
-    // 2. Define Attachment Info for Offscreen Image
-    VkRenderingAttachmentInfo offscreenColorAttachment{};
-    offscreenColorAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    offscreenColorAttachment.imageView = offscreenImageView;
-    offscreenColorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    offscreenColorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    offscreenColorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    offscreenColorAttachment.clearValue.color = { {0.1f, 0.1f, 0.1f, 1.0f} }; // Dark background for internal scene
+    // 2. Render Pass 1
+    VkRenderingAttachmentInfo offscreenAttach{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+    offscreenAttach.imageView = offscreenImageView;
+    offscreenAttach.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    offscreenAttach.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    offscreenAttach.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    offscreenAttach.clearValue.color = { {0.1f, 0.1f, 0.1f, 1.0f} };
 
-    // We reuse the depth buffer (clearing it)
-    VkRenderingAttachmentInfo depthAttachment{};
-    depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    depthAttachment.imageView = depthImageView;
-    depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    depthAttachment.clearValue.depthStencil = { 1.0f, 0 };
+    VkRenderingAttachmentInfo depthAttach{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+    depthAttach.imageView = depthImageView;
+    depthAttach.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depthAttach.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depthAttach.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    depthAttach.clearValue.depthStencil = { 1.0f, 0 };
 
-    VkRenderingInfo offscreenRenderingInfo{};
-    offscreenRenderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    offscreenRenderingInfo.renderArea = { {0, 0}, swapChainExtent };
-    offscreenRenderingInfo.layerCount = 1;
-    offscreenRenderingInfo.colorAttachmentCount = 1;
-    offscreenRenderingInfo.pColorAttachments = &offscreenColorAttachment;
-    offscreenRenderingInfo.pDepthAttachment = &depthAttachment;
+    VkRenderingInfo pass1Info{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+    pass1Info.renderArea = { {0, 0}, swapChainExtent };
+    pass1Info.layerCount = 1;
+    pass1Info.colorAttachmentCount = 1;
+    pass1Info.pColorAttachments = &offscreenAttach;
+    pass1Info.pDepthAttachment = &depthAttach;
 
-    // 3. Render the "Internal" Scene
-    vkCmdBeginRendering(commandBuffer, &offscreenRenderingInfo);
+    vkCmdBeginRendering(commandBuffer, &pass1Info);
 
-    // --- Skybox ---
+    // --- Draw Skybox ---
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, skyboxPipeline);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, skyboxPipelineLayout, 0, 1, &skyboxDescriptorSets[currentFrame], 0, nullptr);
     VkBuffer vertexBuffers[] = { meshBuffers[0].vertexBuffer };
@@ -1368,41 +1386,10 @@ void HelloTriangleApplication::recordCommandBuffer(VkCommandBuffer commandBuffer
     vkCmdBindIndexBuffer(commandBuffer, meshBuffers[0].indexBuffer, 0, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(commandBuffer, meshBuffers[0].indexCount, 1, 0, 0, 0);
 
-    // --- Solid Objects (Normal Scene) ---
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline);
-
-    VkViewport viewport{};
-    viewport.width = static_cast<float>(swapChainExtent.width);
-    viewport.height = static_cast<float>(swapChainExtent.height);
-    viewport.maxDepth = 1.0f;
-    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-
-    VkRect2D scissor{};
-    scissor.extent = swapChainExtent;
-    vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
-
-    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
-
-    for (size_t i = 0; i < meshBuffers.size(); ++i) {
-        VkBuffer vBuffers[] = { meshBuffers[i].vertexBuffer };
-        vkCmdBindVertexBuffers(commandBuffer, 0, 1, vBuffers, offsets);
-        vkCmdBindIndexBuffer(commandBuffer, meshBuffers[i].indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-
-        MaterialPushConstant material{};
-        material.ambient = glm::vec3(0.5f, 0.5f, 0.5f);
-        material.diffuse = glm::vec3(1.0f, 1.0f, 1.0f);
-        material.specular = glm::vec3(1.0f, 1.0f, 1.0f);
-        material.shininess = 32.0f;
-        vkCmdPushConstants(commandBuffer, pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(MaterialPushConstant), &material);
-
-        vkCmdDrawIndexed(commandBuffer, meshBuffers[i].indexCount, 1, 0, 0, 0);
-    }
-
-    // --- Particles ---
+    // --- Draw Particles ---
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, particlePipeline);
     VkBuffer pVertBuffers[] = { particleVertexBuffer };
-    VkDeviceSize pOffsets[] = { 0 };
-    vkCmdBindVertexBuffers(commandBuffer, 0, 1, pVertBuffers, pOffsets);
+    vkCmdBindVertexBuffers(commandBuffer, 0, 1, pVertBuffers, offsets);
     vkCmdBindIndexBuffer(commandBuffer, particleIndexBuffer, 0, VK_INDEX_TYPE_UINT32);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, particlePipelineLayout, 0, 1, &descriptorSets[currentFrame], 0, nullptr);
 
@@ -1415,105 +1402,149 @@ void HelloTriangleApplication::recordCommandBuffer(VkCommandBuffer commandBuffer
     vkCmdEndRendering(commandBuffer);
 
     // ========================================================================
-    // BARRIER: Transition Offscreen Image to SHADER_READ_ONLY
-    // ========================================================================
-    VkImageMemoryBarrier2 barrierToShaderRead{};
-    barrierToShaderRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    barrierToShaderRead.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    barrierToShaderRead.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    barrierToShaderRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-    barrierToShaderRead.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
-    barrierToShaderRead.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    barrierToShaderRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    barrierToShaderRead.image = offscreenImage;
-    barrierToShaderRead.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-
-    VkDependencyInfo dependencyToShaderRead{};
-    dependencyToShaderRead.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dependencyToShaderRead.imageMemoryBarrierCount = 1;
-    dependencyToShaderRead.pImageMemoryBarriers = &barrierToShaderRead;
-    vkCmdPipelineBarrier2(commandBuffer, &dependencyToShaderRead);
-
-    // ========================================================================
-    // PASS 2: Render Textured Cube to Swapchain
+    // PASS 2: Render 3D Cube -> 'sceneImage' (Intermediate)
     // ========================================================================
 
-    // 1. Transition Swapchain to COLOR_ATTACHMENT
-    VkImageMemoryBarrier2 barrierToSwapchain{};
-    barrierToSwapchain.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    barrierToSwapchain.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-    barrierToSwapchain.srcAccessMask = 0;
-    barrierToSwapchain.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    barrierToSwapchain.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    barrierToSwapchain.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    barrierToSwapchain.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    barrierToSwapchain.image = swapChainImages[imageIndex];
-    barrierToSwapchain.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+    // 1. Barrier: offscreenImage (Write -> Read) AND sceneImage (Undefined -> Write)
+    VkImageMemoryBarrier2 barriersPass2[2];
 
-    VkDependencyInfo dependencyToSwapchain{};
-    dependencyToSwapchain.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dependencyToSwapchain.imageMemoryBarrierCount = 1;
-    dependencyToSwapchain.pImageMemoryBarriers = &barrierToSwapchain;
-    vkCmdPipelineBarrier2(commandBuffer, &dependencyToSwapchain);
+    // offscreenImage -> Read Only
+    barriersPass2[0] = barrierToOffscreen; // Reuse struct base
+    barriersPass2[0].srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    barriersPass2[0].srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    barriersPass2[0].dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    barriersPass2[0].dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+    barriersPass2[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    barriersPass2[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barriersPass2[0].image = offscreenImage;
 
-    // 2. Attachment Info for Swapchain
-    VkRenderingAttachmentInfo swapchainAttachment{};
-    swapchainAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-    swapchainAttachment.imageView = swapChainImageViews[imageIndex];
-    swapchainAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    swapchainAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    swapchainAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    swapchainAttachment.clearValue.color = { {0.0f, 0.0f, 0.0f, 1.0f} };
+    // sceneImage -> Attachment Write
+    barriersPass2[1] = barrierToOffscreen; // Reuse struct base
+    barriersPass2[1].srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    barriersPass2[1].srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+    barriersPass2[1].dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    barriersPass2[1].dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    barriersPass2[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barriersPass2[1].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    barriersPass2[1].image = sceneImage;
 
-    // Clear depth again for the second pass!
-    depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    VkDependencyInfo depPass2{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    depPass2.imageMemoryBarrierCount = 2;
+    depPass2.pImageMemoryBarriers = barriersPass2;
+    vkCmdPipelineBarrier2(commandBuffer, &depPass2);
 
-    VkRenderingInfo finalRenderingInfo{};
-    finalRenderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
-    finalRenderingInfo.renderArea = { {0, 0}, swapChainExtent };
-    finalRenderingInfo.layerCount = 1;
-    finalRenderingInfo.colorAttachmentCount = 1;
-    finalRenderingInfo.pColorAttachments = &swapchainAttachment;
-    finalRenderingInfo.pDepthAttachment = &depthAttachment;
+    // 2. Render Pass 2
+    VkRenderingAttachmentInfo sceneAttach{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+    sceneAttach.imageView = sceneImageView;
+    sceneAttach.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    sceneAttach.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    sceneAttach.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    sceneAttach.clearValue.color = { {0.0f, 0.0f, 0.0f, 1.0f} }; // Black background
 
-    // 3. Render the Textured Cube
-    vkCmdBeginRendering(commandBuffer, &finalRenderingInfo);
+    // Reuse depth attachment (Clear it again!)
+    depthAttach.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, texturedCubePipeline);
+    VkRenderingInfo pass2Info{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+    pass2Info.renderArea = { {0, 0}, swapChainExtent };
+    pass2Info.layerCount = 1;
+    pass2Info.colorAttachmentCount = 1;
+    pass2Info.pColorAttachments = &sceneAttach;
+    pass2Info.pDepthAttachment = &depthAttach;
 
+    vkCmdBeginRendering(commandBuffer, &pass2Info);
+
+    VkViewport viewport{};
+    viewport.width = (float)swapChainExtent.width;
+    viewport.height = (float)swapChainExtent.height;
+    viewport.maxDepth = 1.0f;
     vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+
+    VkRect2D scissor{};
+    scissor.extent = swapChainExtent;
     vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
 
-    // Bind the new descriptor set that contains the offscreen texture!
+    // Draw the Cube (Textured with Pass 1 result)
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, texturedCubePipeline);
     vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, texturedCubePipelineLayout, 0, 1, &texturedCubeDescriptorSets[currentFrame], 0, nullptr);
 
-    // Draw the cube (meshBuffers[0])
-    VkBuffer vBuffers2[] = { meshBuffers[0].vertexBuffer };
-    vkCmdBindVertexBuffers(commandBuffer, 0, 1, vBuffers2, offsets);
+    // Bind Cube Mesh
+    VkBuffer cubeVerts[] = { meshBuffers[0].vertexBuffer };
+    vkCmdBindVertexBuffers(commandBuffer, 0, 1, cubeVerts, offsets);
     vkCmdBindIndexBuffer(commandBuffer, meshBuffers[0].indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-
     vkCmdDrawIndexed(commandBuffer, meshBuffers[0].indexCount, 1, 0, 0, 0);
 
     vkCmdEndRendering(commandBuffer);
 
     // ========================================================================
-    // Final Barrier: Transition Swapchain to PRESENT_SRC
+    // PASS 3: Fullscreen Glow -> Swapchain
     // ========================================================================
-    VkImageMemoryBarrier2 barrierToPresent{};
-    barrierToPresent.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    barrierToPresent.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-    barrierToPresent.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    barrierToPresent.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
-    barrierToPresent.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    barrierToPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    barrierToPresent.image = swapChainImages[imageIndex];
-    barrierToPresent.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 
-    VkDependencyInfo dependencyToPresent{};
-    dependencyToPresent.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dependencyToPresent.imageMemoryBarrierCount = 1;
-    dependencyToPresent.pImageMemoryBarriers = &barrierToPresent;
-    vkCmdPipelineBarrier2(commandBuffer, &dependencyToPresent);
+    // 1. Barrier: sceneImage (Write -> Read) AND Swapchain (Undefined -> Write)
+    VkImageMemoryBarrier2 barriersPass3[2];
+
+    // sceneImage -> Read Only
+    barriersPass3[0] = barriersPass2[0]; // Reuse structure
+    barriersPass3[0].image = sceneImage; // Switch to scene image
+
+    // Swapchain -> Attachment Write
+    barriersPass3[1] = barriersPass2[1]; // Reuse structure
+    barriersPass3[1].srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT; // Standard swapchain acquire wait
+    barriersPass3[1].srcAccessMask = 0;
+    barriersPass3[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barriersPass3[1].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    barriersPass3[1].image = swapChainImages[imageIndex];
+
+    VkDependencyInfo depPass3{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    depPass3.imageMemoryBarrierCount = 2;
+    depPass3.pImageMemoryBarriers = barriersPass3;
+    vkCmdPipelineBarrier2(commandBuffer, &depPass3);
+
+    // 2. Render Pass 3
+    VkRenderingAttachmentInfo swapchainAttach{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+    swapchainAttach.imageView = swapChainImageViews[imageIndex];
+    swapchainAttach.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    swapchainAttach.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    swapchainAttach.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    swapchainAttach.clearValue.color = { {0.0f, 0.0f, 0.0f, 1.0f} };
+
+    VkRenderingInfo pass3Info{ VK_STRUCTURE_TYPE_RENDERING_INFO };
+    pass3Info.renderArea = { {0, 0}, swapChainExtent };
+    pass3Info.layerCount = 1;
+    pass3Info.colorAttachmentCount = 1;
+    pass3Info.pColorAttachments = &swapchainAttach;
+    // No depth attachment needed for fullscreen quad
+
+    vkCmdBeginRendering(commandBuffer, &pass3Info);
+
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipeline);
+    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+    vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+
+    // Bind Scene Image (Pass 2 Result)
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipelineLayout, 0, 1, &postDescriptorSets[currentFrame], 0, nullptr);
+
+    // Draw Fullscreen Triangle (3 vertices generated by shader)
+    vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+
+    vkCmdEndRendering(commandBuffer);
+
+    // ========================================================================
+    // Final Barrier: Swapchain -> Present
+    // ========================================================================
+    VkImageMemoryBarrier2 barrierPresent{};
+    barrierPresent.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    barrierPresent.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    barrierPresent.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    barrierPresent.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+    barrierPresent.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    barrierPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barrierPresent.image = swapChainImages[imageIndex];
+    barrierPresent.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+    VkDependencyInfo depPresent{ VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    depPresent.imageMemoryBarrierCount = 1;
+    depPresent.pImageMemoryBarriers = &barrierPresent;
+    vkCmdPipelineBarrier2(commandBuffer, &depPresent);
 
     if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) {
         throw std::runtime_error("Failed to record command buffer!");
@@ -1554,23 +1585,15 @@ void HelloTriangleApplication::updateUniformBuffer(uint32_t currentImage) {
 
 // --- Offscreen Implementation ---
 void HelloTriangleApplication::createOffscreenResources() {
-    // 1. Create Image
-    // We match the SwapChain format and extent so it fits the screen
+    // --- 1. Create Offscreen Image (For Fire/Skybox) ---
     createImage(
         swapChainExtent.width, swapChainExtent.height,
-        swapChainImageFormat,
-        VK_IMAGE_TILING_OPTIMAL,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, // Important flags! [cite: 52]
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        offscreenImage,
-        offscreenImageMemory
+        swapChainImageFormat, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, offscreenImage, offscreenImageMemory
     );
-
-    // 2. Create Image View
     offscreenImageView = createImageView(offscreenImage, swapChainImageFormat, VK_IMAGE_ASPECT_COLOR_BIT);
 
-    // 3. Create Sampler
-    // We use a standard linear sampler to read the texture later
     VkSamplerCreateInfo samplerInfo{};
     samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     samplerInfo.magFilter = VK_FILTER_LINEAR;
@@ -1578,16 +1601,28 @@ void HelloTriangleApplication::createOffscreenResources() {
     samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    samplerInfo.anisotropyEnable = VK_FALSE; // Blur/Post-process usually doesn't need anisotropy
+    samplerInfo.anisotropyEnable = VK_FALSE;
     samplerInfo.maxAnisotropy = 1.0f;
     samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
-    samplerInfo.unnormalizedCoordinates = VK_FALSE;
-    samplerInfo.compareEnable = VK_FALSE;
-    samplerInfo.compareOp = VK_COMPARE_OP_ALWAYS;
     samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
 
     if (vkCreateSampler(device, &samplerInfo, nullptr, &offscreenSampler) != VK_SUCCESS) {
         throw std::runtime_error("failed to create offscreen sampler!");
+    }
+
+    // --- 2. Create Scene Image (For the 3D Cube) [cite: 52-53] ---
+    // This is NEW. It's identical to the offscreen image.
+    createImage(
+        swapChainExtent.width, swapChainExtent.height,
+        swapChainImageFormat, VK_IMAGE_TILING_OPTIMAL,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, sceneImage, sceneImageMemory
+    );
+    sceneImageView = createImageView(sceneImage, swapChainImageFormat, VK_IMAGE_ASPECT_COLOR_BIT);
+
+    // We can reuse the sampler info
+    if (vkCreateSampler(device, &samplerInfo, nullptr, &sceneSampler) != VK_SUCCESS) {
+        throw std::runtime_error("failed to create scene sampler!");
     }
 }
 
@@ -1775,6 +1810,130 @@ void HelloTriangleApplication::createTexturedCubeDescriptorSets() {
         descriptorWrites[1].pImageInfo = &imageInfo;
 
         vkUpdateDescriptorSets(device, static_cast<uint32_t>(descriptorWrites.size()), descriptorWrites.data(), 0, nullptr);
+    }
+}
+
+/* Post-process Implementation*/
+void HelloTriangleApplication::createPostPipeline() {
+    // 1. Descriptor Layout (Simple: just 1 sampler)
+    VkDescriptorSetLayoutBinding samplerBinding{};
+    samplerBinding.binding = 0; // Let's use binding 0 for simplicity in the post shader
+    samplerBinding.descriptorCount = 1;
+    samplerBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    samplerBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    VkDescriptorSetLayoutCreateInfo layoutInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    layoutInfo.bindingCount = 1;
+    layoutInfo.pBindings = &samplerBinding;
+
+    if (vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &postDescriptorSetLayout) != VK_SUCCESS) {
+        throw std::runtime_error("failed to create post descriptor layout!");
+    }
+
+    // 2. Pipeline Layout
+    VkPipelineLayoutCreateInfo pipelineLayoutInfo{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pipelineLayoutInfo.setLayoutCount = 1;
+    pipelineLayoutInfo.pSetLayouts = &postDescriptorSetLayout;
+
+    vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &postPipelineLayout);
+
+    // 3. Shaders
+    auto vertCode = readFile("shaders/fullscreen.vert.spv");
+    auto fragCode = readFile("shaders/blur.frag.spv"); // This will contain the glow logic
+    VkShaderModule vertModule = createShaderModule(vertCode);
+    VkShaderModule fragModule = createShaderModule(fragCode);
+
+    VkPipelineShaderStageCreateInfo shaderStages[] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vertModule, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fragModule, "main", nullptr}
+    };
+
+    // 4. States (No Vertex Input, No Culling, No Depth)
+    VkPipelineVertexInputStateCreateInfo vertexInput{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO }; // Empty
+    VkPipelineInputAssemblyStateCreateInfo inputAssembly{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkPipelineViewportStateCreateInfo viewportState{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    viewportState.viewportCount = 1; viewportState.scissorCount = 1;
+
+    VkPipelineRasterizationStateCreateInfo rasterizer{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    rasterizer.lineWidth = 1.0f;
+    rasterizer.cullMode = VK_CULL_MODE_NONE; // Don't cull the fullscreen triangle
+    rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+
+    VkPipelineMultisampleStateCreateInfo multisampling{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo depthStencil{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    depthStencil.depthTestEnable = VK_FALSE; // Always draw on top
+
+    VkPipelineColorBlendAttachmentState colorBlendAttachment{};
+    colorBlendAttachment.colorWriteMask = 0xF;
+    colorBlendAttachment.blendEnable = VK_FALSE;
+
+    VkPipelineColorBlendStateCreateInfo colorBlending{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    colorBlending.attachmentCount = 1;
+    colorBlending.pAttachments = &colorBlendAttachment;
+
+    std::vector<VkDynamicState> dynStates = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dynamicState{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    dynamicState.dynamicStateCount = (uint32_t)dynStates.size();
+    dynamicState.pDynamicStates = dynStates.data();
+
+    VkPipelineRenderingCreateInfo renderingInfo{ VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
+    renderingInfo.colorAttachmentCount = 1;
+    renderingInfo.pColorAttachmentFormats = &swapChainImageFormat; // Output to Screen
+
+    VkGraphicsPipelineCreateInfo pipelineInfo{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    pipelineInfo.pNext = &renderingInfo;
+    pipelineInfo.stageCount = 2;
+    pipelineInfo.pStages = shaderStages;
+    pipelineInfo.pVertexInputState = &vertexInput;
+    pipelineInfo.pInputAssemblyState = &inputAssembly;
+    pipelineInfo.pViewportState = &viewportState;
+    pipelineInfo.pRasterizationState = &rasterizer;
+    pipelineInfo.pMultisampleState = &multisampling;
+    pipelineInfo.pDepthStencilState = &depthStencil;
+    pipelineInfo.pColorBlendState = &colorBlending;
+    pipelineInfo.pDynamicState = &dynamicState;
+    pipelineInfo.layout = postPipelineLayout;
+
+    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &postPipeline) != VK_SUCCESS) {
+        throw std::runtime_error("failed to create post pipeline!");
+    }
+
+    vkDestroyShaderModule(device, vertModule, nullptr);
+    vkDestroyShaderModule(device, fragModule, nullptr);
+}
+
+void HelloTriangleApplication::createPostDescriptorSets() {
+    std::vector<VkDescriptorSetLayout> layouts(MAX_FRAMES_IN_FLIGHT, postDescriptorSetLayout);
+    VkDescriptorSetAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    allocInfo.descriptorPool = descriptorPool;
+    allocInfo.descriptorSetCount = static_cast<uint32_t>(MAX_FRAMES_IN_FLIGHT);
+    allocInfo.pSetLayouts = layouts.data();
+
+    postDescriptorSets.resize(MAX_FRAMES_IN_FLIGHT);
+    if (vkAllocateDescriptorSets(device, &allocInfo, postDescriptorSets.data()) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to allocate post descriptor sets!");
+    }
+
+    for (size_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++) {
+        // We bind the "sceneImage" (Pass 2 result) here
+        VkDescriptorImageInfo imageInfo{};
+        imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        imageInfo.imageView = sceneImageView;
+        imageInfo.sampler = sceneSampler; // or offscreenSampler if reused
+
+        VkWriteDescriptorSet descriptorWrite{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+        descriptorWrite.dstSet = postDescriptorSets[i];
+        descriptorWrite.dstBinding = 0; // Matches binding=0 in blur.frag
+        descriptorWrite.dstArrayElement = 0;
+        descriptorWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        descriptorWrite.descriptorCount = 1;
+        descriptorWrite.pImageInfo = &imageInfo;
+
+        vkUpdateDescriptorSets(device, 1, &descriptorWrite, 0, nullptr);
     }
 }
 
